@@ -5,7 +5,7 @@ from __future__ import annotations
 from agent.credential_pool_admin import CredentialPoolAdminMixin
 from agent.credential_pool_model_cooldowns import CredentialPoolModelCooldownMixin, model_cooldown_until
 from agent.credential_pool_errors import _normalize_error_context, redact_error_text
-from agent.credential_pool_selection import CredentialPoolSelectionMixin, seen_in_store
+from agent.credential_pool_selection import CredentialPoolSelectionMixin, persisted_row, seen_in_store
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
 
 import contextlib
@@ -43,8 +43,7 @@ from hermes_cli.auth import (
     _load_auth_store,
     _load_provider_state,
     _load_provider_state_with_source,
-    _resolve_kimi_base_url,
-    _resolve_zai_base_url,
+    resolve_provider_base_url,
     _same_path,
     _save_auth_store,
     _save_provider_state,
@@ -233,10 +232,10 @@ class PooledCredential:
     agent_key: Optional[str] = None
     agent_key_expires_at: Optional[str] = None
     request_count: int = 0
-    # A provider may rate-limit one model while the same credential remains
-    # usable for its sibling models.  Keep that observation separate from the
-    # credential-wide status used for auth and billing failures.
+    # Per-model cooldowns, apart from the credential-wide status auth and billing failures set, and each one's
+    # kind ("entitlement" | "window"), recorded so it is never guessed from the time left (#156399).
     model_cooldowns: Optional[dict[str, float]] = None
+    model_cooldown_kinds: Optional[dict[str, str]] = None
     extra: dict[str, Any] = None  # type: ignore[assignment]
 
     def __post_init__(self):
@@ -1239,11 +1238,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         if is_anthropic and is_borrowed_credential_source(entry.source, self.provider):
             return entry
         try:
-            persisted = next(
-                (p for p in read_credential_pool(self.provider) if isinstance(p, dict) and p.get("id") == entry.id),
-                None,
-            )
-            if not isinstance(persisted, dict):
+            persisted = persisted_row(read_credential_pool(self.provider), entry.id)
+            if not persisted:
                 return entry
             disk_pair = auth_mod._credential_token_pair(persisted)
             live = self._find(lambda e: e.id == entry.id) or entry  # ``entry`` may predate a sibling thread's save
@@ -1295,6 +1291,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         try:
             with _auth_store_lock():
                 state = _load_provider_state(_load_auth_store(), self.provider)
+                persisted = persisted_row(read_credential_pool(self.provider), entry.id)
             tokens = state.get("tokens") if isinstance(state, dict) else None
             if not isinstance(tokens, dict):
                 return entry
@@ -1338,10 +1335,13 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                     "Pool entry %s: syncing %s tokens from auth.json (refreshed by another process)",
                     entry.id, display,
                 )
+                # A peer's renewal commits the same pair to this row and the singleton under its own verdict (a quota
+                # probe keeps the 429 cooldown), so adopt that verdict; a pair the row never held is a re-login.
+                peer_rotation = auth_mod._credential_token_pair(persisted) == (store_access, store_refresh)
                 field_updates: dict[str, Any] = {
                     "access_token": store_access or entry.access_token,
                     "refresh_token": store_refresh or entry.refresh_token,
-                    **_CLEAR_STATUS,
+                    **({key: persisted.get(key) for key in _CLEAR_STATUS} if peer_rotation else _CLEAR_STATUS),
                 }
                 if state.get("last_refresh"):
                     field_updates["last_refresh"] = state["last_refresh"]
@@ -1591,7 +1591,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             from agent import anthropic_credentials as ac
             args = (refreshed["access_token"], refreshed["refresh_token"], refreshed["expires_at_ms"])
             if entry.source == "claude_code":
-                ac._write_claude_code_credentials(*args, spent_refresh_token=entry.refresh_token or "")
+                ac._write_claude_code_credentials(*args, spent_refresh_token=entry.refresh_token or "", **ac.granted_scopes_kwargs(refreshed))
             else:
                 ac._write_hermes_oauth_credentials(*args, target=_singleton_target_for_entry(self, entry))
         except Exception as wexc:
@@ -1910,16 +1910,19 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             else:
                 self._refresh_entry(entry, force=False)
 
-    def _reset_cleared_after(self, entry: PooledCredential) -> Optional[float]:
-        """Epoch of a ``hermes auth reset`` persisted by another process AFTER *entry*'s status, else None."""
+    def _reset_cleared_after(self, entry: PooledCredential) -> Optional[dict[str, Any]]:
+        """The health a ``hermes auth reset`` persisted by another process AFTER *entry*'s status left (its marker
+        and the model cooldowns it kept), else None. The two come as one: a marker adopted without them makes a
+        later reconcile read the reset as already seen and keep the model cooldowns it cleared (#148937)."""
         try:
-            row = next((p for p in read_credential_pool(self.provider)
-                        if isinstance(p, dict) and p.get("id") == entry.id), None)
-            cleared = _parse_absolute_timestamp((row or {}).get("status_cleared_at"))
+            row = persisted_row(read_credential_pool(self.provider), entry.id)
+            cleared = _parse_absolute_timestamp(row.get("status_cleared_at"))
         except Exception as exc:
             logger.debug("Pool entry %s: could not read reset marker: %s", entry.id, exc)
             return None
-        return cleared if cleared and cleared > (entry.last_status_at or 0.0) else None
+        if not cleared or cleared <= (entry.last_status_at or 0.0):
+            return None
+        return {"status_cleared_at": cleared, **{f: row.get(f) or None for f in ("model_cooldowns", "model_cooldown_kinds")}}
 
     def _resync_stale_entry(self, entry: PooledCredential) -> PooledCredential:
         """Re-read an exhausted/DEAD singleton-seeded entry from its token authority.
@@ -1932,9 +1935,9 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         """
         if entry.last_status not in {STATUS_EXHAUSTED, STATUS_DEAD}:
             return entry
-        cleared_at = self._reset_cleared_after(entry)
-        if cleared_at is not None:
-            return self._adopt(entry, persist=False, **_MARK_OK, status_cleared_at=cleared_at)
+        reset = self._reset_cleared_after(entry)
+        if reset is not None:
+            return self._adopt(entry, persist=False, **_MARK_OK, **reset)
         if entry.source != _RESYNC_SOURCE.get(self.provider):
             return entry
         if self.provider == "anthropic":
@@ -2039,18 +2042,6 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         self._last_no_entries_log_at = now
         logger.info("credential pool %s: no available entries (all exhausted or empty)", self.provider)
 
-    def reclaim(self, credential_id: str, *, model: Optional[str] = None) -> Optional[PooledCredential]:
-        """Entry *credential_id* once its cooldown has lifted (cleared and token-refreshed the way
-        ``select`` would), else ``None``. Never bumps ``request_count`` or round-robin order: a
-        live session asking "may I go back?" every turn is not a request."""
-        with self._lock:
-            available, pending = self._available_entries(clear_expired=True, refresh=True, model=model)
-        if any(e.id == credential_id for e in pending):
-            self._refresh_pending_entries([e for e in pending if e.id == credential_id])
-            with self._lock:
-                available, _pending = self._available_entries(clear_expired=True, refresh=True, model=model)
-        return next((e for e in available if e.id == credential_id), None)
-
     # ---- rotation ----------------------------------------------------------
 
     def _identify_failed_entry(
@@ -2116,8 +2107,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         if self._is_model_scoped_failure(status_code, model, failure_reason, error_context):
             # A generic Anthropic 429 (per-model rate limit) or a Codex account model
             # entitlement rejection: bench this model only, the credential stays
-            # available for its siblings.
-            self._cool_down_model(entry, model, error_context, failure_reason=failure_reason)
+            # available for its siblings. The store first: a reset run elsewhere must
+            # not come back with this pool's older cooldowns.
+            with self._store_synced():
+                self._cool_down_model(entry, model, error_context, failure_reason=failure_reason)
             logger.info("credential pool: %s unavailable for model %s; other models stay available", _label, model)
             self._current_id = None
             return frozenset(), model
@@ -2287,9 +2280,9 @@ def _upsert_entry(entries: list[PooledCredential], provider: str, source: str, p
                 field_updates[key] = value
         elif key in _EXTRA_KEYS and existing.extra.get(key) != value:
             extra_updates[key] = value
-    # A rotated token makes the old exhaustion/error state stale.
-    if token_changed and existing.last_status is not None:
-        field_updates.update(_CLEAR_STATUS)
+    # A rotated token makes the old exhaustion/error state stale, model benches too (a re-login may be a new plan, #127917).
+    if token_changed and (existing.last_status is not None or existing.model_cooldowns):
+        field_updates.update(_CLEAR_STATUS, model_cooldowns=None, model_cooldown_kinds=None)
     if field_updates or extra_updates:
         if extra_updates:
             field_updates["extra"] = {**existing.extra, **extra_updates}
@@ -2649,11 +2642,7 @@ def _env_payload(*, env_var: str, token: str, base_url: str) -> dict[str, Any]:
     return payload
 
 
-# Region-specific endpoints inferred from the key itself.
-_ENV_BASE_URL_RESOLVERS = {
-    "kimi-coding": _resolve_kimi_base_url,
-    "zai": _resolve_zai_base_url,
-}
+_ENV_SEED_PROFILE_BASE_URL = frozenset({"kimi-coding", "zai"})
 
 
 def _env_key_var_candidates(env_vars: list[str], entries: list[PooledCredential]) -> list[str]:
@@ -2713,14 +2702,13 @@ def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool
         env_vars = ["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
     env_vars = _env_key_var_candidates(env_vars, entries)
 
-    resolve_base_url = _ENV_BASE_URL_RESOLVERS.get(provider)
     for env_var in env_vars:
         token = get_env_prefer_dotenv(env_var)
         if not token:
             continue
         base_url = env_url or pconfig.inference_base_url
-        if resolve_base_url is not None:
-            base_url = resolve_base_url(token, pconfig.inference_base_url, env_url)
+        if provider in _ENV_SEED_PROFILE_BASE_URL:
+            base_url = resolve_provider_base_url(provider, token, pconfig.inference_base_url, env_url, bundled_only=True)
         seed.upsert(f"env:{env_var}", _env_payload(env_var=env_var, token=token, base_url=base_url))
     return seed.result
 
