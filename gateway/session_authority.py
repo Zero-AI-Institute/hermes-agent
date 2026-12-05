@@ -6,6 +6,7 @@ Transport attachment never constructs an agent or takes a turn lease.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -87,6 +88,9 @@ class LiveSession:
     # ``(revision key, payload)`` of the last ``session.context_breakdown``: Desktop re-polls it on
     # every idle mount and reconnect, and a rebuild walks the whole stored transcript (#140667).
     context_breakdown: tuple | None = None
+    # The compacted size an off-turn compaction published (``session_usage.publish_compacted_context``):
+    # what ``session.stats`` / a resume snapshot answers until an agent measures the session again.
+    compacted_context: dict | None = None
     # A viewer attached while a guarded deferred pick awaits consent: the next boundary asks again.
     reask_pick: bool = False
     # (principal, effort) of a ``/reasoning`` command that arrived while a turn ran: applied in memory at
@@ -209,6 +213,8 @@ class SessionAuthority:
         # (gateway/session_viewer_close); a viewer attaching again cancels it.
         self.pending_closes = {}
         self.orphan_closes = {}  # session id -> grace timer of a session left with no viewer, never closed
+        self.queued_closes = collections.deque()
+        self.close_worker = None
         # Logical owner rotated away by the exhaustion auto-reset -> its session key: an admission
         # that reserved it before the rotation commits on that key's current route instead.
         self.rotated_owners = {}
