@@ -5,6 +5,7 @@ import {
   isStableOpen,
   JSON_RPC_METHOD_NOT_FOUND,
   LOCAL_CONNECTION_ID,
+  probeGatewayLiveness,
   reconnectBackoffDelayMs
 } from '@hermes/shared'
 import { useEffect, useRef, useState } from 'react'
@@ -12,13 +13,14 @@ import { useEffect, useRef, useState } from 'react'
 import { canonicalOwnerProfile } from '@/api/canonical-protocol'
 import { createGatewayEventDedupe } from '@/app/gateway/gateway-event-dedupe'
 import { reportStartupLatency } from '@/app/gateway/report-startup-latency'
+import { routeSessionId } from '@/app/routes'
 import { shouldApplyPostBootProgressError } from '@/components/boot-failure-reauth'
 import type { DesktopBootProgress, HermesConnection, HermesWindowState } from '@/global'
 import { HermesGateway } from '@/hermes'
 import { translateNow } from '@/i18n'
 import { bootStepCopy } from '@/lib/boot-copy'
+import { cloudSignInRefusalOf } from '@/lib/browser-transport'
 import { desktopDefaultCwd } from '@/lib/desktop-fs'
-import { probeGatewayLiveness } from '@/lib/gateway-liveness-policy'
 import { resolveDesktopGatewayWsUrl } from '@/lib/gateway-ws-url'
 import { hostHas } from '@/lib/host-capabilities'
 import { browserLaunchProfile } from '@/lib/platform'
@@ -40,6 +42,7 @@ import {
   setDesktopBootStep
 } from '@/store/boot'
 import { resetBackgroundPollingGuard } from '@/store/composer-status'
+import { warnIfBackendNeedsAttention } from '@/store/config-issues-warning'
 import { primaryWireSource, recordConnectionWire } from '@/store/connection-wire'
 import { noteBackendDrop, noteBackendExited } from '@/store/desktop-metrics'
 import {
@@ -120,8 +123,11 @@ import {
   recordSessionEventScope,
   resetTileRuntimeBindings
 } from '@/store/session-states'
-import { warnIfTerminalBackendUnavailable } from '@/store/terminal-backend-warning'
-import { isPeerInstanceWindow, secondaryWindowOwnerRoute, windowProfileOverride } from '@/store/windows'
+import {
+  isPeerInstanceWindow,
+  relayedWindowOwnerRoute,
+  windowProfileOverride
+} from '@/store/windows'
 
 import { sshGatewayAttachErrorKind } from '../../../../../shared/src/ssh-gateway-attach-errors'
 
@@ -203,9 +209,12 @@ export function primaryRuntimeConnectionId(connection: Pick<HermesConnection, 'c
  * origin's saved default, is selected on top of the primary instead of becoming it.
  */
 async function openWebappTabProfile(desktop: Window['hermesDesktop'], primary: string, startup: boolean) {
+  const hashTargetsSession = Boolean(routeSessionId(window.location.hash.replace(/^#/, '')))
   const profile =
     windowProfileOverride() ??
-    (startup && !isPeerInstanceWindow() ? (await desktop.profile?.getDefault?.())?.profile?.trim() : null)
+    (startup && !isPeerInstanceWindow() && !hashTargetsSession
+      ? (await desktop.profile?.getDefault?.())?.profile?.trim()
+      : null)
 
   if (!profile || normalizeProfileKey(profile) === primary) {
     return
@@ -796,17 +805,18 @@ export function useGatewayBoot({
     // default profile's last session (#82285). The override wins over the
     // stored preference; absent, behavior is unchanged.
     async function getWindowBackend(startup = false): Promise<HermesConnection> {
-      // Webapp: a secondary session pop-out may target a relayed saved gateway;
-      // every other tab uses the serving gateway's own socket (openWebappTabProfile).
+      // Webapp: a secondary session pop-out or relayed agent peer window targets
+      // a relayed saved gateway; every other tab uses the serving gateway's socket.
       if (hostHas('servingOriginConnection')) {
-        const relayed = secondaryWindowOwnerRoute()
+        const relayed = relayedWindowOwnerRoute()
 
         if (relayed && relayed.connectionId !== LOCAL_CONNECTION_ID) {
           if (!desktop.getConnectionFor) {
             throw new Error(`No connection with id "${relayed.connectionId}"`)
           }
 
-          return desktop.getConnectionFor(relayed)
+          // The window the user opened onto it (`startup`) is their open: it may wake the machine.
+          return desktop.getConnectionFor({ ...relayed, ...(startup && { wake: true }) })
         }
 
         return desktop.getConnection()
@@ -1089,7 +1099,7 @@ export function useGatewayBoot({
         watchLocalRuntimeJobs()
         // A Docker/SSH terminal backend that fails its probe means shell
         // commands silently cannot run — say so once, with a way out.
-        void warnIfTerminalBackendUnavailable()
+        warnIfBackendNeedsAttention()
       } catch (err) {
         const mayPublishFailure =
           !cancelled && (switchToken === null ? !$gatewaySwitching.get() : isCurrentGatewaySwitch(switchToken))
@@ -1195,7 +1205,11 @@ export function useGatewayBoot({
       }
     }
 
-    const gateway = adoptedFromHmr ? survivor!.gateway : new HermesGateway()
+    // The stall probe's in-flight-work signal is the same one the primary's
+    // window-lifecycle probe reads, so a busy turn keeps #95327's deferral.
+    const gateway = adoptedFromHmr
+      ? survivor!.gateway
+      : new HermesGateway({ workingSessionCount: () => $workingSessionIds.get().length })
 
     // Every socket this window owns (the primary below, every registry
     // secondary via onEvent) funnels through this one gate before any store
@@ -1825,8 +1839,17 @@ export function useGatewayBoot({
         // A Docker/SSH terminal backend that fails its probe means shell
         // commands silently cannot run — say so once, with a way out. Cold
         // launch is the common path, so it must warn too, not only softSwitch.
-        void warnIfTerminalBackendUnavailable()
+        warnIfBackendNeedsAttention()
       } catch (err) {
+        // A Cloud primary's refused Nous login: its one prompt, parked (no boot retry, no recovery
+        // overlay, no automatic redial); the user's own open is what tries again.
+        if (!cancelled && cloudSignInRefusalOf(err) && primaryReauth.recordFailure(err)) {
+          primaryReauth.finishBootOverlay()
+          setSessionsLoading(false)
+
+          return
+        }
+
         if (!cancelled) {
           const message = err instanceof Error ? err.message : String(err)
 
@@ -1905,7 +1928,7 @@ export function useGatewayBoot({
         return
       }
 
-      void warnIfTerminalBackendUnavailable()
+      warnIfBackendNeedsAttention()
     }
 
     if (adoptedFromHmr) {
