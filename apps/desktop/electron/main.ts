@@ -221,12 +221,14 @@ import { forgetRemovedGlobalRoute, registerGlobalRoute, removeSavedConnection } 
 import { buildRemoteBlock } from './connection-remote-block'
 import { liveWindowState, overlayWindowState } from './connection-window-state'
 import { describeCrashReason, installCrashForensics } from './crash-forensics'
+import { createCrashRecoveryTracker, fileRunStateStore } from './crash-recovery-notice'
 import { resolveDesktopUserData } from './data-paths'
 import { parseDataUrl } from './data-url'
 import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
 import { createPreflightGatewayRunner, DEFAULT_PLUGINS_BOOT_MESSAGE, DEFAULT_PLUGINS_BOOT_PHASE, DEFAULT_PLUGINS_POOL_PREFLIGHT_TIMEOUT_SECONDS } from './default-plugins-preflight'
+import { looksLikeDesktopAppBinary } from './desktop-app-binary'
 import { loadOrCreateInstallationId, sshOwnershipId } from './desktop-installation'
-import { formatDesktopLogLine, formatLogStamp } from './desktop-log-line'
+import { formatApiRequestFailure, formatDesktopLogLine, formatLogStamp } from './desktop-log-line'
 import {
   createDesktopProfilePreferences,
   DESKTOP_PROFILE_NAME_RE,
@@ -473,7 +475,7 @@ import { rehomePrimaryConnection } from './primary-connection-rehome'
 import { PrimaryProfilePin, resolveLaunchProfile } from './primary-profile-pin'
 import { connectPrimaryRemote } from './primary-remote-startup'
 import { applyDesktopIdentity, PRODUCT_IDENTITY } from './product-identity'
-import { invalidateLocalGatewayRoute, sendProfileApiRequest } from './profile-api-redial'
+import { backupSource, checkTransferBackend, invalidateLocalGatewayRoute, sendProfileApiRequest } from './profile-api-redial'
 import { registerProfileBackendIpc } from './profile-backend-ipc'
 import {
   assertLocalProfileCanStart,
@@ -618,6 +620,7 @@ import { installSystemCaTrust } from './system-ca'
 import { terminalGatewayTarget } from './terminal-gateway-target'
 import { registerTerminalIpc } from './terminal-ipc'
 import { applyTitleBarOverlay, isHexColor, nativeOverlayWidth, titleBarOverlayOptions } from './titlebar-overlay-width'
+import { requireTransferRoute } from './transfer-destination'
 import {
   applyWindowsBackdrop,
   defaultTranslucencyState,
@@ -1296,11 +1299,19 @@ let desktopSshBudgets: DesktopSshBudgets = {} // desktop.ssh_*_timeout (#132508)
   applyLaunchSwitches(app.commandLine, desktopLaunchConfig, process.argv.slice(1))
 }
 
+// Remembers an unclean last quit and a reloaded renderer so the window can say so once.
+const crashRecovery = createCrashRecoveryTracker({
+  store: fileRunStateStore(() => app.getPath('userData')),
+  version: app.getVersion(),
+  log: rememberLog
+})
+
 // Linux: a runtime `--no-sandbox` kills renderers on /dev/shm (linux-sandbox-relaunch.ts).
 if (isPrimaryInstance) {
   // A deliberate restart is no GPU failure: settle both ladders' boot witnesses before it.
   relaunchIfNoSandboxCameTooLate(relauncher, () => {
     nvidiaEglRecovery.cleanExit()
+    crashRecovery.markCleanExit()
     clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
   })
 }
@@ -2886,51 +2897,6 @@ async function unwrapWindowsVenvHermesCommand(command, backendArgs) {
     basename: p => path.basename(p),
     rememberLog
   })
-}
-
-function normalizeExecutablePathForCompare(commandPath) {
-  if (!commandPath) {
-    return null
-  }
-
-  let resolved = path.resolve(String(commandPath))
-
-  try {
-    resolved = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved)
-  } catch {
-    // Fallback to path.resolve() above.
-  }
-
-  return IS_WINDOWS ? resolved.toLowerCase() : resolved
-}
-
-function looksLikeDesktopAppBinary(commandPath) {
-  if (!IS_WINDOWS || !commandPath) {
-    return false
-  }
-
-  const normalizedCandidate = normalizeExecutablePathForCompare(commandPath)
-  const normalizedCurrentExec = normalizeExecutablePathForCompare(process.execPath)
-
-  if (normalizedCandidate && normalizedCurrentExec && normalizedCandidate === normalizedCurrentExec) {
-    return true
-  }
-
-  let resolved = path.resolve(String(commandPath))
-
-  try {
-    resolved = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved)
-  } catch {
-    // Keep resolved path fallback.
-  }
-
-  const resourcesDir = path.join(path.dirname(resolved), 'resources')
-
-  // existsSync for the archive: Electron's asar shim stats app.asar itself as a directory (so
-  // fileExists was always false) and constructs the deprecated fs.Stats doing it (#96857).
-  return (
-    fs.existsSync(path.join(resourcesDir, 'app.asar')) || directoryExists(path.join(resourcesDir, 'app.asar.unpacked'))
-  )
 }
 
 function isHermesSourceRoot(root) {
@@ -10912,6 +10878,7 @@ async function teardownSshForQuit(): Promise<void> {
 
 async function exitAfterBackendShutdown(code) {
   nvidiaEglRecovery.cleanExit()
+  crashRecovery.markCleanExit()
 
   try {
     await backendShutdown.run()
@@ -11465,8 +11432,12 @@ const minimizeToTray = createMinimizeToTray({
 })
 registerLocalGatewayService({ log: rememberLog, resolveBackend: resolveHermesBackend, cwd: resolveHermesCwd, home: HERMES_HOME,
   parentEnv: () => profileBackendParentEnv({ hermesHome: HERMES_HOME, profile: 'default' }), routeFor: id => windowConnectionRoutes.get(id),
-  remoteRouteFor: profile => resolveDesktopRemoteRoute({ config: readDesktopConnectionConfig(), profile: profile ?? primaryProfileKey(),
-    env: { token: process.env.HERMES_DESKTOP_REMOTE_TOKEN, url: process.env.HERMES_DESKTOP_REMOTE_URL }, registry: readDesktopConnectionsRegistry() }) })
+  remoteRouteFor })
+
+function remoteRouteFor(profile) {
+  return resolveDesktopRemoteRoute({ config: readDesktopConnectionConfig(), profile: profile ?? primaryProfileKey(),
+    env: { token: process.env.HERMES_DESKTOP_REMOTE_TOKEN, url: process.env.HERMES_DESKTOP_REMOTE_URL }, registry: readDesktopConnectionsRegistry() })
+}
 
 function focusWindow(win) {
   if (!win || win.isDestroyed()) {
@@ -13148,7 +13119,13 @@ function createWindow(bootRenderer?: { index: string; missing: string[] } | null
     reloadMax: RENDERER_RELOAD_MAX,
     recentReloadTimesRef: rendererReloadTimesRef,
     reloadOnFailedLoad: true,
-    onRendererGone: reason => desktopMetrics.recordRendererGone(mainContentsId, reason)
+    onRendererGone: reason => {
+      desktopMetrics.recordRendererGone(mainContentsId, reason)
+
+      if (!isQuittingForHandoff && !backendShutdown.hasStarted()) {
+        crashRecovery.recordRendererGone(reason)
+      }
+    }
   })
 
   // Electron always passes the event first. The canonical (Electron 36+) shape
@@ -13679,6 +13656,7 @@ ipcMain.handle('hermes:local-backend:probe', async () => {
 
   return { bootstrapNeeded: backend?.kind === 'bootstrap-needed' }
 })
+ipcMain.handle('hermes:transfer-source', async (_event, profile) => backupSource(profile, profileRouteOptions, remoteRouteFor))
 ipcMain.handle('hermes:connection-config:get', async (_event, profile) =>
   sanitizeDesktopConnectionConfig(readDesktopConnectionConfig(), profile)
 )
@@ -15106,6 +15084,9 @@ async function dispatchRegistryApiRequest(
 
   const authHost = nousAuthHostRequest(request, registryConnectionId)
   const { connection, requestPath, response } = await sendRegistryApiRequest<any, any>({
+    expectedTransferSource: request?.expectedTransferSource,
+    expectedTransferUrl: request?.expectedTransferUrl,
+    savedRow: () => readDesktopConnectionsRegistry().connections.find(c => c.id === registryConnectionId),
     ensure: () => request?.passive
       ? ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost, passive: true })
       : backendDialClaims.run(`${backendScopeKey(registryConnectionId, routeProfile)}${authHost ? '#auth-host' : ''}`, () => ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost })),
@@ -15168,6 +15149,7 @@ async function handleHermesApiRequest(request) {
 
 // Every request the launched-profile host does not answer itself.
 async function forwardHermesApiRequest(request, registryConnectionId) {
+  requireTransferRoute(request?.expectedTransferUrl, registryConnectionId)
   if (registryConnectionId) {
     if (isAllProfilesSessionListRequest(request?.method, request?.path)) {
       const aggregate = await interceptSessionRequestForRemote(request, registryConnectionId)
@@ -15229,7 +15211,10 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
     const sent = await sendProfileApiRequest({
       body: request?.body,
       ensure: (targetProfile, ensureOpts) => ensureBackend(targetProfile, ensureOpts),
-      fetch: (current, reqPath, fetchOpts) => fetchJsonForBackend(current, reqPath, fetchOpts),
+      fetch: (current, reqPath, fetchOpts) => {
+        checkTransferBackend(request?.expectedTransferSource, current)
+        return fetchJsonForBackend(current, reqPath, fetchOpts)
+      },
       forget: (targetProfile, routeReq) => forgetLocalGatewayDescriptor(targetProfile, routeReq),
       method: request?.method,
       passive: request?.passive,
@@ -15263,20 +15248,6 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
   }
 
   return response
-}
-
-// Format an api-request failure for desktop.log. The renderer only ever sees
-// the invoke rejection; the real stack lives here in main, so persist it
-// before rethrowing. Clamp: paths and error detail must not bloat the log.
-function formatApiRequestFailure(
-  request: { method?: string; path?: string } | null | undefined,
-  error: unknown
-): string {
-  const method = String(request?.method ?? 'GET').toUpperCase()
-  const path = String(request?.path ?? '(no path)').slice(0, 500)
-  const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
-
-  return `[hermes:api ${method} ${path}] ${detail}`.slice(0, 6000)
 }
 
 ipcMain.handle('hermes:api', withCloudSignInSentinel(async (_event, request) => {
@@ -16118,6 +16089,11 @@ ipcMain.handle('hermes:fetchLinkTitle', (_event, url) => fetchLinkTitle(url))
 
 ipcMain.handle('hermes:resolveFavicon', (_event, url) => resolveFaviconCached(url))
 
+// Only the primary window shows the notice; a pop-out or helper window must not consume it.
+ipcMain.handle('hermes:crash-notice:take', event =>
+  mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents ? crashRecovery.take() : []
+)
+
 ipcMain.handle('hermes:logs:reveal', async () => {
   try {
     await fs.promises.mkdir(path.dirname(DESKTOP_LOG_PATH), { recursive: true })
@@ -16925,6 +16901,7 @@ app.whenReady().then(async () => {
   // updated to vX.Y.Z" once its bridge is up. Same-version markers (update
   // never landed) are deleted silently.
   const relaunchInfo: ConsumedRelaunch = consumePendingRelaunch(app, app.getVersion())
+  crashRecovery.beginRun()
 
   if (relaunchInfo.wasUpdateRelaunch) {
     rememberLog(`[updates] post-update relaunch detected (from ${relaunchInfo.fromVersion})`)
@@ -17274,6 +17251,7 @@ app.on('before-quit', event => {
   appQuitting = true
   quitInProgress = true
   nvidiaEglRecovery.cleanExit()
+  crashRecovery.markCleanExit()
 
   minimizeToTray.beginQuit()
   mainProcessLagWatchdog.stop()
