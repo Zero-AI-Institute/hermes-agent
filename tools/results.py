@@ -46,7 +46,7 @@ from agent.model_metadata import CHARS_PER_TOKEN
 from session_rules.recovery import NO_EFFECT_TOOL_NAMES, tool_may_have_side_effect
 from agent.redaction.exact_stream import redact_exact_values
 from hermes_constants import hermes_home_key
-from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
+from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text, spillover_names_in_text
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
 
 logger = logging.getLogger(__name__)
@@ -251,6 +251,7 @@ def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> s
 
 PERSISTED_OUTPUT_TAG = "<persisted-output>"
 PERSISTED_OUTPUT_CLOSING_TAG = "</persisted-output>"
+_LINK_HEAD_BYTES = 16_384
 STORAGE_DIR = os.path.join(tempfile.gettempdir(), "hermes-results")
 _ARCHIVE_SUBDIRS = (SPILLOVER_SUBDIR, PRUNED_SUBDIR)
 # Fallback spillover age only (unreadable config); the real default is the session
@@ -316,11 +317,29 @@ def expired_archive_fields(path: str) -> dict:
 
 def referenced_spillover_names(spill_dir) -> set | None:
     """Basenames under *spill_dir* (``cache/spillover`` or ``cache/pruned``) still referenced by any
-    message in the home's ``state.db``; ``None`` when the reference set is unknown (see
-    :func:`referenced_archive_refs`)."""
-    refs = referenced_archive_refs(spill_dir.parent.parent)
+    message in the home's ``state.db``, or for a spill by a prune original such a message names;
+    ``None`` when the reference set is unknown (see :func:`referenced_archive_refs`)."""
+    home = spill_dir.parent.parent
+    refs = referenced_archive_refs(home)
     prefix = f"cache/{spill_dir.name}/"
+    if refs and prefix == SPILLOVER_SUBDIR + "/":
+        try:
+            for ref in [ref for ref in refs if ref.startswith(PRUNED_SUBDIR + "/")]:
+                refs.update(prefix + name for name in spills_linked_from(home / ref))
+        except OSError:
+            return None  # an unreadable original may link any spill: keep them all
     return None if refs is None else {ref[len(prefix):] for ref in refs if ref.startswith(prefix)}
+
+
+def spills_linked_from(original) -> set:
+    """Spill basenames the prune original at *original* links to. The original of an oversized result is
+    only its preview and the path of the full file. That block is small, so a bounded head is read."""
+    try:
+        with open(original, "rb") as fh:
+            head = fh.read(_LINK_HEAD_BYTES).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return set()
+    return spillover_names_in_text(head) if PERSISTED_OUTPUT_TAG in head else set()
 
 
 def referenced_archive_refs(home) -> set | None:
@@ -431,14 +450,37 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
         spill_dir = get_hermes_home() / subdir
         spill_dir.mkdir(parents=True, exist_ok=True)
         path = spill_dir / filename
-        with open(path, "xb" if exclusive else "wb") as fh:  # exclusive: never overwrite another original
+        # Call IDs repeat across sessions. Claim each filename atomically, including
+        # the fallback: a prior transcript may still refer to either path.
+        while True:
+            try:
+                stream = open(path, "xb")
+            except FileExistsError:
+                if exclusive:
+                    raise
+                if path.stat().st_size == len(data) and path.read_bytes() == data:
+                    # Renew before cleanup: this turn has not recorded its reference yet.
+                    os.utime(path, None)
+                    _prune_spillover_once()
+                    return str(path)
+                if path.name == filename:
+                    path = path.with_name(f"{path.stem}_{hashlib.sha256(data).hexdigest()[:16]}{path.suffix}")
+                else:
+                    # An identical retry may reach the fallback while it is still being
+                    # written. Save a separate copy rather than waiting or losing the link.
+                    path = path.with_name(f"{path.stem}_{uuid4().hex}{path.suffix}")
+                    stream = open(path, "xb")
+                    break
+            else:
+                break
+        with stream as fh:
             created = True
             fh.write(data)
         persisted_size = os.stat(path).st_size
         # Size first (cheap), then the bytes: the content is already in memory.
         exact = persisted_size == len(data) and path.read_bytes() == data
     except OSError as exc:
-        if exclusive and created:
+        if created:
             try:
                 path.unlink()
             except OSError as cleanup_error:
@@ -1168,7 +1210,7 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
         visible = _sandbox_visible_spillover_path(host_path, env) if host_path else None
         if visible is not None:
             return _persisted(visible, f" [host: {host_path}]")
-        remote_path = f"{_resolve_storage_dir(env)}/{filename}"
+        remote_path = f"{_resolve_storage_dir(env)}/{os.path.basename(host_path or filename)}"
         try:
             if _write_to_sandbox(persisted_content, remote_path, env):
                 return _persisted(remote_path)
