@@ -2502,6 +2502,9 @@ export const en: Translations = {
     steerQueued: 'Queued for the next checkpoint',
     stopRequested: 'Stop requested',
     requestRejected: 'The subagent did not accept the request',
+    requestUnconfirmed: 'Delivery unconfirmed. Check the subagent’s progress before sending again.',
+    steerUnavailable: 'The Hermes running this chat cannot steer subagents. Update it where this chat runs.',
+    stopUnavailable: 'The Hermes running this chat cannot stop one subagent. Update it where this chat runs, or stop the whole turn.',
     delegation: index => `Delegation ${index}`,
     workers: count => `${count} workers`,
     workersActive: count => `${count} active`,
@@ -3526,6 +3529,8 @@ export const en: Translations = {
     row: {
       pin: 'Pin',
       unpin: 'Unpin',
+      pinFailed: "Couldn't pin session",
+      unpinFailed: "Couldn't unpin session",
       markUnread: 'Mark as unread',
       markRead: 'Mark as read',
       unreadFailed: 'Could not update unread state',
@@ -3939,6 +3944,7 @@ export const en: Translations = {
   },
 
   statusStack: {
+    rosterDelayed: seconds => `Subagent updates delayed · ${seconds}s`,
     hideStack: 'Hide status stack',
     showStack: 'Show status stack',
     agents: 'Agents',
@@ -4946,7 +4952,6 @@ export const en: Translations = {
       processingPrompt: 'Processing prompt',
       waitingForModel: model => `Waiting for ${model}`,
       waitingForResponse: 'Waiting for response',
-      waitingFirstToken: model => `Waiting for ${model} · first token`,
       waitingSlowModel: model => `Waiting for ${model} · taking longer than usual`,
       waitingSlowResponse: 'Taking longer than usual',
       stillThinking: 'Still thinking',

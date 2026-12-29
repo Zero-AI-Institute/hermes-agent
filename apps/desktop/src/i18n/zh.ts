@@ -2532,6 +2532,9 @@ export const zhOverrides = {
     steerQueued: '已排队，等待下一个检查点',
     stopRequested: '已请求停止',
     requestRejected: '子代理未接受请求',
+    requestUnconfirmed: '无法确认是否送达。请先查看子智能体的进度，再决定是否重新发送。',
+    steerUnavailable: '运行此对话的 Hermes 无法引导子代理。请在此对话运行的位置更新它。',
+    stopUnavailable: '运行此对话的 Hermes 无法单独停止子代理。请在此对话运行的位置更新它，或停止整个回合。',
     delegation: index => `派发 ${index}`,
     workers: count => `${count} 个工作单元`,
     workersActive: count => `${count} 个活跃`,
@@ -3521,6 +3524,8 @@ export const zhOverrides = {
     row: {
       pin: '置顶',
       unpin: '取消置顶',
+      pinFailed: '无法置顶会话',
+      unpinFailed: '无法取消置顶会话',
       markUnread: '标记为未读',
       markRead: '标记为已读',
       unreadFailed: '无法更新未读状态',
@@ -3889,6 +3894,7 @@ export const zhOverrides = {
   },
 
   statusStack: {
+    rosterDelayed: seconds => `子代理更新延迟 · ${seconds} 秒`,
     hideStack: '隐藏状态面板',
     showStack: '显示状态面板',
     agents: '代理',
@@ -4851,7 +4857,6 @@ export const zhOverrides = {
       processingPrompt: '正在处理提示词',
       waitingForModel: model => `正在等待 ${model}`,
       waitingForResponse: '正在等待回复',
-      waitingFirstToken: model => `正在等待 ${model} · 首个词元`,
       waitingSlowModel: model => `正在等待 ${model} · 耗时较平时更长`,
       waitingSlowResponse: '耗时较平时更长',
       stillThinking: '仍在思考',
